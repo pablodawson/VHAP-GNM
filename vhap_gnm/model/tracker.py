@@ -1480,7 +1480,10 @@ class GlobalTracker(GnmTracker):
                 if self.cfg.exp.checkpoint_every:
                     self.save_checkpoint("global", epoch_i + 1, optimizer, scheduler)
 
-                if (epoch_i + 1) % 10 == 0:
+                # a full evaluation pass over every frame (~4 min at 3500 frames; it also saves tracked params for
+                # that epoch). VHAP_EVAL_EVERY_EPOCHS (default 10) thins them; the last epoch always evaluates.
+                every = int(os.environ.get("VHAP_EVAL_EVERY_EPOCHS", "10"))
+                if (epoch_i + 1) % every == 0 or epoch_i + 1 == num_epochs:
                     self.evaluate(make_visualization=True, epoch=epoch_i+1)
     
     def optimize_iter(self, sample, optimizer, stage):

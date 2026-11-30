@@ -37,6 +37,29 @@ torch.multiprocessing.set_sharing_strategy('file_system')
 
 
 max_threads = min(multiprocessing.cpu_count(), 8)
+IMAGE_SUFFIX = "jpg"  # export images (main's --image-format); masks stay PNG
+
+
+class Writer:
+    """Background file writes (PNG / JPEG encoding) that overlap with the next frames' work, at most a few batches
+    in flight. Replaces a thread pool rebuilt and drained every max_threads frames."""
+
+    def __init__(self):
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_threads)
+        self.pending = []
+
+    def submit(self, path2data):
+        self.pending.append(self.pool.submit(write_data, path2data))
+        if len(self.pending) > 4 * max_threads:
+            done = self.pending[:max_threads]
+            for f in done:
+                f.result()  # re-raise write errors here
+            self.pending = self.pending[max_threads:]
+
+    def close(self):
+        for f in self.pending:
+            f.result()
+        self.pool.shutdown()
 
 
 class NeRFDatasetWriter:
@@ -62,7 +85,7 @@ class NeRFDatasetWriter:
         }
         
         print(f"Writing images to {self.tgt_folder}")
-        worker_args = []
+        writer = Writer()
         timestep_indices = set()
         camera_indices = set()
         for i, item in tqdm(enumerate(self.dataloader), total=len(self.dataloader)):
@@ -103,7 +126,7 @@ class NeRFDatasetWriter:
                 
                 "transform_matrix": transform_matrix.tolist(),
 
-                "file_path": f"images/{item['timestep_index']:05d}_{item['camera_index']:02d}.png",
+                "file_path": f"images/{item['timestep_index']:05d}_{item['camera_index']:02d}.{IMAGE_SUFFIX}",
             }
 
             path2data = {
@@ -115,18 +138,8 @@ class NeRFDatasetWriter:
                 path2data[str(self.tgt_folder / frame_item['fg_mask_path'])] = item['alpha_map']
 
             db['frames'].append(frame_item)
-            worker_args.append([path2data])
-            
-            #--- no threading
-            # if len(worker_args) > 0:
-            #     write_data(path2data)
-
-            #--- threading
-            if len(worker_args) == max_threads or i == len(self.dataloader)-1:
-                with concurrent.futures.ThreadPoolExecutor(max_threads) as executor:
-                    futures = [executor.submit(write_data, *args) for args in worker_args]
-                    concurrent.futures.wait(futures)
-                worker_args = []
+            writer.submit(path2data)
+        writer.close()
             
         # add shared intrinsic parameters to be compatible with other nerf libraries
         db.update({
@@ -364,21 +377,21 @@ class MaskFromGNM:
         )
         self.dataloader = DataLoader(dataset, shuffle=False, batch_size=None, collate_fn=None, num_workers=min(multiprocessing.cpu_count(), 8))
 
-        self.head_model = GnmHead()
+        self.head_model = GnmHead().cuda()  # GNM runs on CUDA (vhap_gnm.model.gnm's device patches)
 
         self.mesh_renderer = NVDiffRenderer(use_opengl=False)
 
     @torch.no_grad()
     def write(self):
         t2verts = {}
-        worker_args = []
+        writer = Writer()
         print(f"Generating masks from GNM...")
         for i, frame in enumerate(tqdm(self.dataloader)):
 
             # get GNM vertices
             timestep = frame['timestep_index']
             if timestep not in t2verts:
-                t2verts[timestep] = infer_gnm_params(self.head_model, frame['gnm_param'], [0]).cuda()
+                t2verts[timestep] = infer_gnm_params(self.head_model, frame['gnm_param'], [0])
             verts = t2verts[timestep]
 
             # render to get forground mask
@@ -413,19 +426,8 @@ class MaskFromGNM:
                 #     str(frame['fg_mask_path']).replace('fg_masks', 'fg_masks_'): fg_mask.byte().cpu().numpy(),
                 # })
 
-            write_data(path2data)
-            worker_args.append([path2data])
-
-            #--- no threading
-            # if len(worker_args) > 0:
-            #     write_data(path2data)
-
-            #--- threading
-            if len(worker_args) == max_threads or i == len(self.dataloader)-1:
-                with concurrent.futures.ThreadPoolExecutor(max_threads) as executor:
-                    futures = [executor.submit(write_data, *args) for args in worker_args]
-                    concurrent.futures.wait(futures)
-                worker_args = []
+            writer.submit(path2data)  # (each image and mask used to be written twice: synchronously and again here)
+        writer.close()
 
     def get_mask(self, verts, RT, K, h, w):
         faces = self.head_model.faces.cuda()
@@ -490,6 +492,10 @@ def infer_gnm_params(head_model: GnmHead, gnm_params: Dict, indices:List):
     for k in gnm_params:
         if isinstance(gnm_params[k], np.ndarray):
             gnm_params[k] = torch.tensor(gnm_params[k])
+    dev = next(head_model.buffers()).device  # the parameters follow the model (CPU or CUDA)
+    gnm_params = {k: v.to(dev) if torch.is_tensor(v) else v for k, v in gnm_params.items()}
+    if static_offset is not None:
+        static_offset = static_offset.to(dev)
     with torch.no_grad():
         verts = head_model(
             gnm_params['identity'][None, ...].expand(len(indices), -1),
@@ -518,8 +524,10 @@ def write_data(path2data):
         if not path.parent.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
 
-        if path.suffix in [".png", ".jpg"]:
-            Image.fromarray(data).save(path)
+        if path.suffix == ".jpg":
+            Image.fromarray(data).save(path, quality=95)  # images (PIL's default 75 is too lossy for training)
+        elif path.suffix == ".png":
+            Image.fromarray(data).save(path, compress_level=1)  # masks: fast, still lossless
         elif path.suffix in [".obj"]:
             with open(path, "w") as f:
                 f.write(data)
@@ -628,8 +636,12 @@ def main(
         create_mask_from_mesh: bool=True,
         epoch: int=-1,
         train_ratio: float=0.7,
+        image_format: Literal['jpg', 'png']='jpg',
     ):
-    """train_ratio: leading fraction of timesteps used for training; the rest is the test split."""
+    """train_ratio: leading fraction of timesteps used for training; the rest is the test split. image_format: the
+    exported images (JPEG quality 95 by default: ~4x faster to write and read than PNG at 1024; masks stay PNG)."""
+    global IMAGE_SUFFIX
+    IMAGE_SUFFIX = image_format
     print(f"Begin exportation from {src_folder}")
     assert src_folder.exists(), f"Folder not found: {src_folder}"
     src_folder, cfg = load_config(src_folder)

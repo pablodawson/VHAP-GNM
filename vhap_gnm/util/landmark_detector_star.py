@@ -243,8 +243,27 @@ class LandmarkDetectorSTAR:
         device_ids = list(map(int, device_ids.split(",")))
         self.alignment = Alignment(args, model_path, dl_framework="pytorch", device_ids=device_ids)
 
+    def _detect_face(self, img):
+        """dlib's HOG face detector, which dominated landmark time (~5 frames/s: CPU, the full frame upsampled 2x).
+        Our crops hold one large face (~35% of the width), so it runs on a copy VHAP_DETECT_SIZE px on the long side
+        (default 384, no upsampling) and the box is scaled back; the shape predictor and STAR still see the full
+        image. Falls back to the original full-resolution search when the small image has no face; 0 disables it."""
+        size = int(os.environ.get("VHAP_DETECT_SIZE", "384"))
+        h, w = img.shape[:2]
+        if size and max(h, w) > size:
+            k = size / max(h, w)
+            small = cv2.resize(img, (round(w * k), round(h * k)), interpolation=cv2.INTER_AREA)
+            found = self.detector(small, 0)
+            if len(found):
+                boxes = dlib.rectangles()
+                for d in found:
+                    boxes.append(dlib.rectangle(int(d.left() / k), int(d.top() / k), int(d.right() / k),
+                                                int(d.bottom() / k)))
+                return boxes
+        return self.detector(img, 1)
+
     def detect_single_image(self, img):
-        bbox = self.detector(img, 1)
+        bbox = self._detect_face(img)
 
         if len(bbox) == 0:
             bbox = np.zeros(5) - 1
