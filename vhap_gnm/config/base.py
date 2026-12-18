@@ -236,6 +236,11 @@ class ExperimentConfig(Config):
     keyframes: Tuple[int, ...] = tuple()
     photometric: bool = True
     """enable photometric optimization, otherwise only landmark optimization"""
+    init_params: Optional[Path] = None
+    """Per-frame GNM predictions to start from (gnm_talk/gmr.py: GMR, a ViT regressor trained on multi-view data; npz
+    with frame, identity, expression). Identity starts at their median and each frame's expression at its prediction,
+    and the identity / expression regularisers pull towards those instead of towards zero. Pose still carries over
+    from the previous frame (GMR's per-frame pose is noisier than frame-to-frame motion)."""
 
 @dataclass()
 class StageConfig(Config):

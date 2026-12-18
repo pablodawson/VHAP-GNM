@@ -523,7 +523,8 @@ class GnmTracker:
 
         # expression regularization
         if self.opt_dict['expr']:
-            reg_expr = (self.expr[timesteps] / std_expr) ** 2
+            prior = 0 if getattr(self, "expr_prior", None) is None else self.expr_prior[timesteps]
+            reg_expr = ((self.expr[timesteps] - prior) / std_expr) ** 2
             log_dict["reg_expr"] = self.cfg.w.reg_expr * reg_expr.mean()
             if 'tracking' in stage:
                 expr_smooth = self.compute_expr_smooth_energy(timesteps)
@@ -531,7 +532,8 @@ class GnmTracker:
 
         # identity regularization
         if self.opt_dict['identity']:
-            reg_identity = (self.identity / std_identity) ** 2
+            prior = 0 if getattr(self, "identity_prior", None) is None else self.identity_prior
+            reg_identity = ((self.identity - prior) / std_identity) ** 2
             log_dict["reg_identity"] = self.cfg.w.reg_identity * reg_identity.mean()
 
         # texture regularization
@@ -1332,6 +1334,37 @@ class GlobalTracker(GnmTracker):
         if self.lights is not None:
             train_tensors += [self.lights]
 
+        # a learned per-frame prediction to start from (exp.init_params): identity and expressions, and the priors
+        self.identity_prior = self.expr_prior = None
+        if self.cfg.exp.init_params is not None:
+            pred = np.load(self.cfg.exp.init_params)
+            frames, expr = pred["frame"].astype(int), torch.as_tensor(pred["expression"], dtype=torch.float32)
+            assert frames.max() < self.n_timesteps, "init_params frames beyond the sequence"
+            self.identity_prior = torch.as_tensor(np.median(pred["identity"], 0), dtype=torch.float32).to(self.device)
+            self.expr_prior = torch.zeros_like(self.expr)
+            self.expr_prior[torch.as_tensor(frames)] = expr.to(self.device)
+            missing = np.setdiff1d(np.arange(self.n_timesteps), frames)
+            if len(missing):  # frames without a prediction: the nearest one's
+                near = frames[np.abs(frames[None] - missing[:, None]).argmin(1)]
+                self.expr_prior[torch.as_tensor(missing)] = self.expr_prior[torch.as_tensor(near)]
+            self.identity.data.copy_(self.identity_prior)
+            self.expr.data.copy_(self.expr_prior)
+            # a video fit's pose (axis-angle per joint: neck, head, left eye, right eye; translation): its frame-to-frame
+            # motion seeds each next frame (initialize_next_timtestep); its camera differs from ours, which only the
+            # neck rotation and translation see, through one rotation measured at timestep 0
+            self.pose_prior = None
+            if "rotations" in pred and "translation" in pred:
+                rot = np.zeros((self.n_timesteps, 4, 3), np.float32)
+                tra = np.zeros((self.n_timesteps, 3), np.float32)
+                rot[frames], tra[frames] = pred["rotations"].reshape(-1, 4, 3), pred["translation"].reshape(-1, 3)
+                if len(missing):
+                    rot[missing], tra[missing] = rot[near], tra[near]
+                self.pose_prior = (rot, tra)
+                self.head_pose.data.copy_(torch.as_tensor(rot[:, 1]))
+                self.eyes_pose.data.copy_(torch.as_tensor(rot[:, 2:4].reshape(-1, 6)))
+            self.logger.info(f"Initialised from {self.cfg.exp.init_params}: {len(frames)} frames"
+                             f"{', with pose' if self.pose_prior is not None else ''}")
+
         if self.cfg.model.use_static_offset:
             self.static_offset = torch.zeros(1, self.head.v_template.shape[0], 3).to(self.device)
             train_tensors += [self.static_offset]
@@ -1591,6 +1624,25 @@ class GlobalTracker(GnmTracker):
 
         return params
 
+    def _prior_motion(self, t_src, t_tgt):
+        """The pose of t_tgt from the tracked pose of t_src and the pose prior's motion between them: joints compose
+        their relative rotation; the neck rotation and translation are global, so the prior's motion is first
+        rotated into our camera (C: tracked neck rotation at timestep 0 times the prior's inverse)."""
+        from scipy.spatial.transform import Rotation as R
+        rot, tra = self.pose_prior
+        if not hasattr(self, "_prior_C"):
+            self._prior_C = R.from_rotvec(self.rotation[0].detach().cpu().numpy()) * R.from_rotvec(rot[0, 0]).inv()
+        C = self._prior_C
+        out = {}
+        for j, cur in enumerate([self.rotation[t_src], self.head_pose[t_src], self.eyes_pose[t_src, :3],
+                                 self.eyes_pose[t_src, 3:]]):
+            delta = R.from_rotvec(rot[t_tgt, j]) * R.from_rotvec(rot[t_src, j]).inv()
+            if j == 0:
+                delta = C * delta * C.inv()
+            out[j] = (delta * R.from_rotvec(cur.detach().cpu().numpy())).as_rotvec().astype(np.float32)
+        out["t"] = (self.translation[t_src].detach().cpu().numpy() + C.apply(tra[t_tgt] - tra[t_src])).astype(np.float32)
+        return out
+
     def initialize_next_timtestep(self, timesteps):
         timestep_stride = timesteps[-1].item() - timesteps[0].item() + 1
 
@@ -1598,10 +1650,18 @@ class GlobalTracker(GnmTracker):
         for s in range(timestep_stride):
             t_tgt = t_src + s + 1
             if t_tgt < self.n_timesteps - 1:
-                self.translation[t_tgt].data.copy_(self.translation[t_src])
-                self.rotation[t_tgt].data.copy_(self.rotation[t_src])
-                self.head_pose[t_tgt].data.copy_(self.head_pose[t_src])
-                self.eyes_pose[t_tgt].data.copy_(self.eyes_pose[t_src])
-                self.expr[t_tgt].data.copy_(self.expr[t_src])
+                if getattr(self, "pose_prior", None) is not None:  # the prior's motion from the tracked pose
+                    m = self._prior_motion(t_src.item(), t_tgt.item())
+                    dev = self.rotation.device
+                    self.rotation[t_tgt].data.copy_(torch.as_tensor(m[0], device=dev))
+                    self.head_pose[t_tgt].data.copy_(torch.as_tensor(m[1], device=dev))
+                    self.eyes_pose[t_tgt].data.copy_(torch.as_tensor(np.concatenate([m[2], m[3]]), device=dev))
+                    self.translation[t_tgt].data.copy_(torch.as_tensor(m["t"], device=dev))
+                else:
+                    self.translation[t_tgt].data.copy_(self.translation[t_src])
+                    self.rotation[t_tgt].data.copy_(self.rotation[t_src])
+                    self.head_pose[t_tgt].data.copy_(self.head_pose[t_src])
+                    self.eyes_pose[t_tgt].data.copy_(self.eyes_pose[t_src])
+                self.expr[t_tgt].data.copy_(self.expr[t_src] if self.expr_prior is None else self.expr_prior[t_tgt])
                 if self.cfg.model.use_dynamic_offset:
                     self.dynamic_offset[t_tgt].data.copy_(self.dynamic_offset[t_src])
