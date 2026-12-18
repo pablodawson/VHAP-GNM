@@ -539,7 +539,7 @@ def write_data(path2data):
         else:
             raise NotImplementedError(f"Unknown file type: {path.suffix}")
 
-def split_json(tgt_folder: Path, train_ratio=0.7):
+def split_json(tgt_folder: Path, train_ratio=0.7, val_camera=True):
     db = json.load(open(tgt_folder / "transforms.json", "r"))
     
     # init db for each division
@@ -560,7 +560,7 @@ def split_json(tgt_folder: Path, train_ratio=0.7):
     db_val['timestep_indices'] = timestep_indices[:nt_train]  # validation set share the same timesteps with training set
     db_test['timestep_indices'] = timestep_indices[nt_train:]
 
-    if len(db['camera_indices']) > 1:
+    if len(db['camera_indices']) > 1 and val_camera:
         # when having multiple cameras, leave one camera for validation (novel-view sythesis)
         if 8 in db['camera_indices']:
             # use camera 8 for validation (front-view of the NeRSemble dataset)
@@ -573,7 +573,7 @@ def split_json(tgt_folder: Path, train_ratio=0.7):
             db_val['camera_indices'] = [db['camera_indices'][-1]]
             db_test['camera_indices'] = db['camera_indices']
     else:
-        # when only having one camera, we create an empty validation set
+        # one camera, or every camera kept for training: an empty validation set
         db_train['camera_indices'] = db['camera_indices']
         db_val['camera_indices'] = []
         db_test['camera_indices'] = db['camera_indices']
@@ -637,9 +637,11 @@ def main(
         epoch: int=-1,
         train_ratio: float=0.7,
         image_format: Literal['jpg', 'png']='jpg',
+        val_camera: bool=True,
     ):
     """train_ratio: leading fraction of timesteps used for training; the rest is the test split. image_format: the
-    exported images (JPEG quality 95 by default: ~4x faster to write and read than PNG at 1024; masks stay PNG)."""
+    exported images (JPEG quality 95 by default: ~4x faster to write and read than PNG at 1024; masks stay PNG).
+    val_camera: with several cameras, hold one out of training as the validation (novel view) split."""
     global IMAGE_SUFFIX
     IMAGE_SUFFIX = image_format
     print(f"Begin exportation from {src_folder}")
@@ -661,7 +663,7 @@ def main(
         mask_generator = MaskFromGNM(cfg.data, cfg.model, tgt_folder, background_color)
         mask_generator.write()
 
-    split_json(tgt_folder, train_ratio=train_ratio)
+    split_json(tgt_folder, train_ratio=train_ratio, val_camera=val_camera)
     
     print("Finshed!")
 
